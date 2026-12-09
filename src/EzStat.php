@@ -10,8 +10,8 @@ namespace EzStat;
  */
 class Client
 {
-    /** SDK version, sent as the User-Agent of batch requests. */
-    public const VERSION = '0.2.0';
+    /** SDK version, sent in the User-Agent of every request. */
+    public const VERSION = '0.2.1';
 
     // Batching bounds. A batch request carries at most 100 points and at most 7 KiB of body.
     private const MAX_BATCH_POINTS = 100;
@@ -370,7 +370,13 @@ class Client
     }
 
     /**
-     * Send stat to EzStat API.
+     * Send one stat to the EzStat API.
+     *
+     * The request is a POST with the key and the point in the form-encoded body, never in the
+     * URL (the StatHat-compatible /ez form that the JavaScript SDK uses). Any answer other than
+     * 2xx is a failure, and so is a 2xx whose JSON has "status": "error" (or a non-empty
+     * "error"): the server can refuse a point that way. The reason goes to the logger, with the
+     * key redacted.
      *
      * @param string $stat Stat name
      * @param array $params Additional parameters
@@ -383,29 +389,97 @@ class Client
             'stat' => $stat,
         ], $params);
 
-        $url = $this->baseUrl . '?' . http_build_query($params);
-
         $context = stream_context_create([
             'http' => [
+                'method' => 'POST',
+                'header' => "Content-Type: application/x-www-form-urlencoded\r\n"
+                    . "Accept: application/json\r\n"
+                    . 'User-Agent: ezstat-php/' . self::VERSION . "\r\n",
+                'content' => http_build_query($params, '', '&'),
                 'timeout' => $this->timeout,
                 'ignore_errors' => true,
+                // Never send the key to a redirect target.
+                'follow_location' => 0,
             ],
         ]);
 
-        // A failure raises a PHP warning whose text quotes the URL, and the URL carries the
-        // key. The @ operator keeps it out of PHP's own log; the handler installed here keeps
-        // it away from the application's error handler, which PHP calls even for a suppressed
-        // warning. The request itself is unchanged.
+        // A failure raises a PHP warning; the handler installed here keeps it away from the
+        // application's error handler, which PHP calls even for a suppressed warning.
         set_error_handler(static function (): bool {
             return true;
         });
         try {
-            $response = @file_get_contents($url, false, $context);
+            $response = @file_get_contents(self::singleUrl($this->baseUrl), false, $context);
+            $headers = function_exists('http_get_last_response_headers')
+                ? http_get_last_response_headers()
+                : ($http_response_header ?? null);
         } finally {
             restore_error_handler();
         }
 
-        return $response !== false;
+        if ($response === false) {
+            return false;
+        }
+        $code = self::statusCode(is_array($headers) ? $headers : []);
+        if ($code < 200 || $code > 299) {
+            $this->log(sprintf('ezstat: point not sent: HTTP %d%s', $code, self::answerMessage($response)));
+
+            return false;
+        }
+        $decoded = json_decode($response, true);
+        if (is_array($decoded) && (($decoded['status'] ?? null) === 'error' || !empty($decoded['error']))) {
+            $this->log(sprintf('ezstat: point not stored: HTTP %d with an error answer%s', $code, self::answerMessage($response)));
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * The per-point endpoint. The default base URL is the batch endpoint (.../api/ez); a point
+     * goes to .../ez, as in the JavaScript SDK. Any other base URL is used as given.
+     */
+    private static function singleUrl(string $base): string
+    {
+        return preg_replace('#/api/ez$#', '/ez', $base) ?? $base;
+    }
+
+    /**
+     * The status code of the last response in a list of response header lines (0 if none).
+     *
+     * @param array<int, string> $headers
+     */
+    private static function statusCode(array $headers): int
+    {
+        $code = 0;
+        foreach ($headers as $line) {
+            if (is_string($line) && preg_match('#^HTTP/\S+\s+(\d{3})#', $line, $m) === 1) {
+                $code = (int) $m[1];
+            }
+        }
+
+        return $code;
+    }
+
+    /**
+     * " (msg)" from an {"msg": ...} or {"error": ...} answer, cut to 200 characters; "" if none.
+     */
+    private static function answerMessage(string $body): string
+    {
+        $decoded = json_decode($body, true);
+        if (!is_array($decoded)) {
+            return '';
+        }
+        $text = $decoded['msg'] ?? $decoded['error'] ?? null;
+        if ($text === null) {
+            return '';
+        }
+        if (!is_string($text)) {
+            $text = (string) json_encode($text);
+        }
+
+        return ' (' . substr($text, 0, 200) . ')';
     }
 
     /**

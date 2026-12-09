@@ -182,7 +182,15 @@ if (!$client->count("page_views")) {
 }
 ```
 
+## Security note
+
+Without batching, each point is sent as an HTTP `POST` to `https://api.ezstat.dev/ez` with the key and the
+point in the form-encoded body, never in the URL. A non-2xx answer, or an HTTP 200 whose body is
+`{"status":"error","msg":"..."}`, makes the call return `false` (the reason goes to the `logger` option, with the key redacted).
+
 ## Tests
+
+Hardening tests for the per-point send (a local `php -S` mock server): `php tests/post_hardening.php`.
 
 From this directory, with plain PHP and no Composer:
 
