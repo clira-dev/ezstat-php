@@ -11,7 +11,7 @@ namespace EzStat;
 class Client
 {
     /** SDK version, sent in the User-Agent of every request. */
-    public const VERSION = '0.2.1';
+    public const VERSION = '0.2.2';
 
     // Batching bounds. A batch request carries at most 100 points and at most 7 KiB of body.
     private const MAX_BATCH_POINTS = 100;
@@ -26,6 +26,8 @@ class Client
     private const MAX_RETRY_AFTER = 300;
     // A connection idle for longer than this many seconds is replaced before the next batch.
     private const KEEPALIVE_IDLE = 30.0;
+    /** Single points (batching off): an idle connection is closed after this, before a server's own idle limit. */
+    private const POINT_IDLE = 15.0;
 
     /** @var \WeakMap<Client, bool>|null Every live batching client, held weakly. */
     private static ?\WeakMap $live = null;
@@ -80,6 +82,12 @@ class Client
     private $socket = null;
     private string $socketOrigin = '';
     private float $lastUsed = 0.0;
+    /** Without batching: reuse one connection for the single points (default), or open one per point. */
+    private bool $keepAlive = true;
+    /** The process that opened the socket: a forked child never uses its parent's. */
+    private int $socketPid = 0;
+    /** @var array<int, resource> Sockets a forked child inherited: kept open, never closed from here. */
+    private static array $orphans = [];
     private int $ownerPid = 0;
 
     /**
@@ -91,6 +99,8 @@ class Client
      *   - 'batch' (bool): send points together in batches (default: false)
      *   - 'logger' (callable): receives one line for each point or batch that was not sent
      *   - 'base_url' (string): the endpoint to send to (default: https://api.ezstat.dev/api/ez)
+     *   - 'keepalive' (bool): without batching, reuse one connection for the points (default:
+     *     true); false opens a new connection for every point, as 0.2.1 did
      * @throws \InvalidArgumentException when 'logger' is set and is not callable
      */
     public function __construct(#[\SensitiveParameter] string $apiKey, int $timeout = 5, array $options = [])
@@ -109,6 +119,7 @@ class Client
             $this->logger = $options['logger'];
         }
         $this->batch = isset($options['batch']) && self::boolOption($options['batch']);
+        $this->keepAlive = !isset($options['keepalive']) || self::boolOption($options['keepalive']);
 
         if ($this->batch) {
             $this->buffer = new \SplQueue();
@@ -147,6 +158,10 @@ class Client
         $this->sent = 0;
         $this->failed = 0;
         $this->dropped = 0;
+        // Drop the inherited socket without closing it: the original still uses it.
+        $this->socket = null;
+        $this->socketOrigin = '';
+        $this->lastUsed = 0.0;
         if (!$this->batch) {
             return;
         }
@@ -323,11 +338,16 @@ class Client
      * Send the points that are waiting and stop (batch mode). Spends at most about the client's
      * timeout; points it did not send are counted as failed. Later count() and
      * value() calls return false. Runs on its own when the script ends. Safe to call twice.
-     * Does nothing when batching is off.
+     * With batching off it only closes the connection kept for single points (the client still
+     * works and opens a new one when it needs it).
      */
     public function close(): void
     {
-        if (!$this->batch || $this->closed) {
+        if (!$this->batch) {
+            $this->closeSocket(); // the connection kept for single points; the client still works
+            return;
+        }
+        if ($this->closed) {
             return;
         }
         if ($this->draining) {
@@ -389,6 +409,13 @@ class Client
             'stat' => $stat,
         ], $params);
 
+        if ($this->keepAlive) {
+            $url = self::splitBaseUrl(self::singleUrl($this->baseUrl));
+            if ($url !== null) {
+                return $this->sendKept($url, http_build_query($params, '', '&'));
+            }
+        }
+
         $context = stream_context_create([
             'http' => [
                 'method' => 'POST',
@@ -420,29 +447,78 @@ class Client
         if ($response === false) {
             return false;
         }
-        $code = self::statusCode(is_array($headers) ? $headers : []);
+        return $this->judge(self::statusCode(is_array($headers) ? $headers : []), $response);
+    }
+
+    /**
+     * The verdict on an answer to a single point: 2xx and not a refusal. Only the first 64 KiB
+     * of the body are looked at. A refusal is `status` "error", or `error` a non-empty string
+     * or true (the same rule in every SDK; 0, false, [], {} are not one). The reason goes to
+     * the logger, with the key redacted.
+     */
+    private function judge(int $code, string $response): bool
+    {
+        $response = substr($response, 0, 65536);
         if ($code < 200 || $code > 299) {
-            $this->log(sprintf('ezstat: point not sent: HTTP %d%s', $code, self::answerMessage($response)));
+            $this->log(sprintf('ezstat: point not sent: HTTP %d%s', $code, $this->answerMessage($response)));
 
             return false;
         }
         $decoded = json_decode($response, true);
-        if (is_array($decoded) && (($decoded['status'] ?? null) === 'error' || !empty($decoded['error']))) {
-            $this->log(sprintf('ezstat: point not stored: HTTP %d with an error answer%s', $code, self::answerMessage($response)));
+        if (is_array($decoded)) {
+            $error = $decoded['error'] ?? null;
+            if (($decoded['status'] ?? null) === 'error' || $error === true || (is_string($error) && $error !== '')) {
+                $this->log(sprintf('ezstat: point not stored: HTTP %d with an error answer%s', $code, $this->answerMessage($response)));
 
-            return false;
+                return false;
+            }
         }
 
         return true;
     }
 
     /**
+     * One point on the kept connection: the same socket code as a batch (one kept-alive
+     * connection, replaced when the server closed it while idle, when it was idle for
+     * KEEPALIVE_IDLE seconds or when the endpoint changed, always before a byte is written).
+     * A request that fails once it was written is not sent again on another connection: the
+     * server may already have stored the point.
+     *
+     * @param array{scheme: string, host: string, port: int, path: string} $url
+     */
+    private function sendKept(array $url, string $body): bool
+    {
+        if ($this->socket !== null && $this->socketPid !== $this->currentPid()) {
+            // A forked child: the parent's connection is not ours. Keep it open, never close it.
+            self::$orphans[] = $this->socket;
+            $this->socket = null;
+            $this->socketOrigin = '';
+        }
+        $headers = "Content-Type: application/x-www-form-urlencoded\r\n"
+            . "Accept: application/json\r\n"
+            . 'User-Agent: ezstat-php/' . self::VERSION . "\r\n";
+        try {
+            $answer = $this->exchange($url, $headers, $body, self::POINT_IDLE);
+        } catch (\Throwable $e) {
+            $this->closeSocket();
+
+            return false;
+        }
+        if (!isset($answer['code'])) {
+            return false; // not connected, or the connection failed: never retried
+        }
+
+        return $this->judge((int) $answer['code'], (string) ($answer['body'] ?? ''));
+    }
+
+    /**
      * The per-point endpoint. The default base URL is the batch endpoint (.../api/ez); a point
-     * goes to .../ez, as in the JavaScript SDK. Any other base URL is used as given.
+     * goes to .../ez, as in the JavaScript SDK; a trailing slash on it is ignored. Any other
+     * base URL is used as given.
      */
     private static function singleUrl(string $base): string
     {
-        return preg_replace('#/api/ez$#', '/ez', $base) ?? $base;
+        return preg_replace('#/api/ez/*$#', '/ez', $base) ?? $base;
     }
 
     /**
@@ -463,9 +539,9 @@ class Client
     }
 
     /**
-     * " (msg)" from an {"msg": ...} or {"error": ...} answer, cut to 200 characters; "" if none.
+     * " (msg)" from an {"msg": ...} or {"error": ...} answer, redacted and then cut to 200 characters; "" if none.
      */
-    private static function answerMessage(string $body): string
+    private function answerMessage(string $body): string
     {
         $decoded = json_decode($body, true);
         if (!is_array($decoded)) {
@@ -479,7 +555,8 @@ class Client
             $text = (string) json_encode($text);
         }
 
-        return ' (' . substr($text, 0, 200) . ')';
+        // Redact first, then cut: a key that straddles the cut is never shown in part.
+        return ' (' . substr($this->redact($text), 0, 200) . ')';
     }
 
     /**
@@ -740,8 +817,26 @@ class Client
         if ($url === null) {
             return ['outcome' => self::FAILED, 'detail' => 'the base URL is not http or https', 'wait' => 0.0];
         }
+
+        return $this->exchange(
+            $url,
+            "Content-Type: application/json\r\nAccept: application/json\r\nX-EzStat-Strict: 1\r\n"
+            . 'User-Agent: ezstat-php/' . self::VERSION . "\r\n",
+            $body
+        );
+    }
+
+    /**
+     * One POST on the kept-alive socket (a batch or a single point). $headers is the block of
+     * extra header lines, each ending in CRLF.
+     *
+     * @param array{scheme: string, host: string, port: int, path: string} $url
+     * @return array<string, mixed>
+     */
+    private function exchange(array $url, string $headers, string $body, float $idleLimit = self::KEEPALIVE_IDLE): array
+    {
         $origin = $url['scheme'] . '://' . $url['host'] . ':' . $url['port'];
-        if ($this->socket !== null && ($this->now() - $this->lastUsed > self::KEEPALIVE_IDLE || $this->socketOrigin !== $origin)) {
+        if ($this->socket !== null && ($this->now() - $this->lastUsed > $idleLimit || $this->socketOrigin !== $origin)) {
             // Idle too long, or the endpoint changed: the next request opens a fresh connection.
             $this->socket = null;
         }
@@ -758,14 +853,12 @@ class Client
             }
             $this->socket = $socket;
             $this->socketOrigin = $origin;
+            $this->socketPid = $this->currentPid();
         }
 
         $request = 'POST ' . $url['path'] . " HTTP/1.1\r\n"
             . 'Host: ' . $url['host'] . ($url['port'] === ($url['scheme'] === 'https' ? 443 : 80) ? '' : ':' . $url['port']) . "\r\n"
-            . "Content-Type: application/json\r\n"
-            . "Accept: application/json\r\n"
-            . "X-EzStat-Strict: 1\r\n"
-            . 'User-Agent: ezstat-php/' . self::VERSION . "\r\n"
+            . $headers
             . 'Content-Length: ' . strlen($body) . "\r\n"
             . "\r\n"
             . $body;
@@ -881,22 +974,24 @@ class Client
         // A body read to the end of the connection means the connection ended: it is not reused.
         $close = $close || $toEof;
 
+        // 'code' and 'body' (the first 64 KiB) are for the single-point path.
+        $seen = ['code' => $code, 'body' => substr($body, 0, 65536)];
         if ($code >= 200 && $code < 300) {
             $decoded = json_decode($body, true);
             if (is_array($decoded) && ($decoded['status'] ?? null) === 'error') {
-                return ['outcome' => self::FAILED, 'detail' => sprintf('HTTP %d with an error answer', $code), 'wait' => 0.0, 'close' => $close];
+                return ['outcome' => self::FAILED, 'detail' => sprintf('HTTP %d with an error answer', $code), 'wait' => 0.0, 'close' => $close] + $seen;
             }
 
-            return ['outcome' => self::ACCEPTED, 'detail' => '', 'wait' => 0.0, 'close' => $close];
+            return ['outcome' => self::ACCEPTED, 'detail' => '', 'wait' => 0.0, 'close' => $close] + $seen;
         }
         if (($code === 503 || $code === 429) && isset($headers['retry-after'])) {
             $seconds = self::parseRetryAfter($headers['retry-after'], time());
             if ($seconds !== null) {
-                return ['outcome' => self::RETRY_AFTER, 'detail' => sprintf('HTTP %d', $code), 'wait' => (float) $seconds, 'close' => $close];
+                return ['outcome' => self::RETRY_AFTER, 'detail' => sprintf('HTTP %d', $code), 'wait' => (float) $seconds, 'close' => $close] + $seen;
             }
         }
 
-        return ['outcome' => self::FAILED, 'detail' => sprintf('HTTP %d', $code), 'wait' => 0.0, 'close' => $close];
+        return ['outcome' => self::FAILED, 'detail' => sprintf('HTTP %d', $code), 'wait' => 0.0, 'close' => $close] + $seen;
     }
 
     /**
