@@ -110,6 +110,49 @@ check($ok === false, 'HTTP 429 is a failure');
 [$ok] = scenario(200, 'ok', static fn (Client $c) => $c->count('signups'));
 check($ok === true, 'non-JSON 200 is a success');
 
+// 7. /ez answers 301, 302, 307 or 308 pointing at another local port. The key-bearing body
+// must never reach the redirect target, and the call must return failure.
+function readSeen(string $dir): array
+{
+    if (!is_file($dir . '/seen.jsonl')) {
+        return [];
+    }
+
+    return array_values(array_map(
+        static fn ($l) => json_decode($l, true),
+        array_filter(explode("\n", (string) file_get_contents($dir . '/seen.jsonl')))
+    ));
+}
+
+foreach ([301, 302, 307, 308] as $code) {
+    $targetDir = sys_get_temp_dir() . '/ezstat-mock-' . bin2hex(random_bytes(4));
+    $sourceDir = sys_get_temp_dir() . '/ezstat-mock-' . bin2hex(random_bytes(4));
+    mkdir($targetDir);
+    mkdir($sourceDir);
+    file_put_contents($targetDir . '/answer.json', json_encode(['status' => 200, 'body' => '{"status":"ok"}']));
+    [$targetProc, $targetPort] = startMock($targetDir);
+    file_put_contents($sourceDir . '/answer.json', json_encode([
+        'status' => $code, 'body' => '', 'location' => "http://127.0.0.1:$targetPort/ez",
+    ]));
+    [$sourceProc, $sourcePort] = startMock($sourceDir);
+    $client = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$sourcePort/api/ez"]);
+    $result = $client->count('signups');
+    foreach ([$targetProc, $sourceProc] as $proc) {
+        proc_terminate($proc);
+        proc_close($proc);
+    }
+    $sourceSeen = readSeen($sourceDir);
+    $targetSeen = readSeen($targetDir);
+    foreach ([$targetDir, $sourceDir] as $dir) {
+        array_map('unlink', glob($dir . '/*') ?: []);
+        rmdir($dir);
+    }
+    check(count($sourceSeen) === 1 && ($sourceSeen[0]['method'] ?? '') === 'POST', "$code: the point was POSTed to /ez once");
+    check($targetSeen === [], "$code: nothing was sent to the redirect target");
+    check($result === false, "$code: a redirect is a failure");
+    check($client->stats()['failed'] === 1 && $client->stats()['sent'] === 0, "$code: stats count one failed point");
+}
+
 check(Client::VERSION === '0.2.1', 'version is 0.2.1');
 
 echo $checks - $failures, '/', $checks, " checks passed\n";

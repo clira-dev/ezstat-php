@@ -11,5 +11,8 @@ $entry = [
 ];
 file_put_contents($dir . '/seen.jsonl', json_encode($entry) . "\n", FILE_APPEND | LOCK_EX);
 http_response_code($answer['status']);
+if (isset($answer['location'])) {
+    header('Location: ' . $answer['location']);
+}
 header('Content-Type: application/json');
 echo $answer['body'];
