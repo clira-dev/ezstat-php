@@ -5,7 +5,13 @@
 // "closeheader" answers with Connection: close, "bye" answers and then closes the socket,
 // "redirect:<port>" answers 307 to that port, "hang" never answers. Anything else: 200 {"status":"ok"}.
 [$self, $portFile, $logFile] = $argv;
-$server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+$cert = $argv[3] ?? null; // a PEM with key and certificate: serve TLS instead of plain TCP
+if ($cert !== null) {
+    $ctx = stream_context_create(['ssl' => ['local_cert' => $cert]]);
+    $server = stream_socket_server('tls://127.0.0.1:0', $errno, $errstr, STREAM_SERVER_BIND | STREAM_SERVER_LISTEN, $ctx);
+} else {
+    $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+}
 file_put_contents($portFile, (string) (int) substr(strrchr(stream_socket_get_name($server, false), ':'), 1));
 $clients = [];
 $buffers = [];

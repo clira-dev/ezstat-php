@@ -190,6 +190,62 @@ if (function_exists('pcntl_fork')) {
     });
 }
 
+// 9c. S3 (CoS review of 0.2.2): over TLS, a forked child that ends normally makes PHP close the
+// TLS streams it inherited, which sends a TLS close_notify; the parent's kept connection is then
+// closed by the server. The parent reconnects before its next write: no point is lost or doubled.
+if (function_exists('pcntl_fork') && trim((string) shell_exec('command -v openssl')) !== '') {
+    $tlsDir = sys_get_temp_dir() . '/ezstat-tls-' . bin2hex(random_bytes(4));
+    mkdir($tlsDir);
+    $q = escapeshellarg($tlsDir);
+    shell_exec("openssl req -x509 -newkey rsa:2048 -keyout $q/ca.key -out $q/ca.pem -days 2 -nodes -subj /CN=ezstat-test-ca 2>/dev/null");
+    shell_exec("openssl req -newkey rsa:2048 -keyout $q/server.key -out $q/server.csr -nodes -subj /CN=127.0.0.1 2>/dev/null");
+    file_put_contents($tlsDir . '/ext.cnf', "subjectAltName=IP:127.0.0.1\n");
+    shell_exec("openssl x509 -req -in $q/server.csr -CA $q/ca.pem -CAkey $q/ca.key -CAcreateserial -days 2 -extfile $q/ext.cnf -out $q/server.pem 2>/dev/null");
+    $combo = $tlsDir . '/combo.pem';
+    file_put_contents($combo, file_get_contents($tlsDir . '/server.key') . file_get_contents($tlsDir . '/server.pem'));
+    $oldCa = getenv('SSL_CERT_FILE');
+    putenv('SSL_CERT_FILE=' . $tlsDir . '/ca.pem');
+
+    $dir = sys_get_temp_dir() . '/ezstat-ka-' . bin2hex(random_bytes(4));
+    mkdir($dir);
+    touch($dir . '/log');
+    $proc = proc_open(
+        [PHP_BINARY, __DIR__ . '/keepalive_server.php', $dir . '/port', $dir . '/log', $combo],
+        [0 => ['file', '/dev/null', 'r'], 1 => ['file', '/dev/null', 'w'], 2 => ['file', '/dev/null', 'w']],
+        $pipes
+    );
+    for ($i = 0; $i < 100 && !(is_file($dir . '/port') && filesize($dir . '/port')); $i++) {
+        usleep(50000);
+    }
+    $port = (int) file_get_contents($dir . '/port');
+    $c = new Client(KEY, 3, ['base_url' => "https://127.0.0.1:$port/api/ez"]);
+    check($c->count('parent1') === true, 'TLS: the parent sends');
+    $pid = pcntl_fork();
+    if ($pid === 0) {
+        exit($c->count('child') ? 0 : 1);
+    }
+    pcntl_waitpid($pid, $status);
+    check(pcntl_wexitstatus($status) === 0, 'TLS: the child sends on its own connection');
+    usleep(200000);
+    check($c->count('parent2') === true, 'TLS: the parent sends after the child ended');
+    usleep(200000);
+    $log = readLog($dir);
+    check(count($log['reqs']) === 3 && count(array_unique($log['reqs'])) === 3, 'TLS: every point reached the server exactly once');
+    check($log['conns'] >= 2 && $log['conns'] <= 3, 'TLS: parent, child, and at most one reconnect (got ' . $log['conns'] . ')');
+    check($c->stats() === ['sent' => 2, 'failed' => 0, 'dropped' => 0], 'TLS: the parent counted its two points sent');
+    proc_terminate($proc);
+    proc_close($proc);
+    if ($oldCa === false) {
+        putenv('SSL_CERT_FILE');
+    } else {
+        putenv('SSL_CERT_FILE=' . $oldCa);
+    }
+    array_map('unlink', glob($dir . '/*') ?: []);
+    rmdir($dir);
+    array_map('unlink', glob($tlsDir . '/*') ?: []);
+    rmdir($tlsDir);
+}
+
 // 10. S1: a key at the 200-character cut is not shown in part; S5: the one error rule; S4: the slash.
 foreach ([180, 188, 192, 196, 199, 200] as $pad) {
     withServer(static function (int $port, string $dir) use ($pad): void {

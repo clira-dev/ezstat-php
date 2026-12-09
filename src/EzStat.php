@@ -838,7 +838,7 @@ class Client
         $origin = $url['scheme'] . '://' . $url['host'] . ':' . $url['port'];
         if ($this->socket !== null && ($this->now() - $this->lastUsed > $idleLimit || $this->socketOrigin !== $origin)) {
             // Idle too long, or the endpoint changed: the next request opens a fresh connection.
-            $this->socket = null;
+            $this->closeSocket();
         }
         if ($this->socket !== null && $this->serverClosedSocket()) {
             // The server closed it while it was idle. Reconnecting here, before anything is
@@ -1105,7 +1105,13 @@ class Client
     private function closeSocket(): void
     {
         if (is_resource($this->socket)) {
-            @fclose($this->socket);
+            if ($this->socketPid !== 0 && $this->socketPid !== $this->currentPid()) {
+                // A forked child: this connection belongs to the parent. Never fclose it here
+                // (over TLS that sends a close_notify on the shared socket): keep it referenced.
+                self::$orphans[] = $this->socket;
+            } else {
+                @fclose($this->socket);
+            }
         }
         $this->socket = null;
         $this->socketOrigin = '';
@@ -1331,7 +1337,11 @@ class Client
         $this->bufferBytes = 0;
         $this->pending = null;
         $this->notBefore = 0.0;
-        // Drop the inherited socket without closing it: the parent still uses it.
+        // Drop the inherited socket without closing it: the parent still uses it. Keep it
+        // referenced so the child does not destroy the stream (over TLS that sends close_notify).
+        if (is_resource($this->socket)) {
+            self::$orphans[] = $this->socket;
+        }
         $this->socket = null;
         $this->socketOrigin = '';
         $this->sent = 0;

@@ -136,8 +136,13 @@ extension to install beyond `openssl` for `https://` addresses.
   `false` and counts as failed, as in 0.2.1.
 - The `$timeout` applies to opening the connection and to each request, as before. A redirect is
   never followed.
-- A copy made with `clone`, and a process started with `pcntl_fork()`, never use or close the
-  connection of the original: each opens its own.
+- A copy made with `clone` never uses or closes the connection of the original: it opens its own.
+- A process started with `pcntl_fork()` never uses the original's connection: it opens its own.
+  Over plain `http://` it does not close it either. Over `https://`, when the child process ends
+  normally, PHP closes the TLS streams it inherited, which sends a TLS close_notify on the shared
+  connection, so the server closes the parent's kept connection. The parent notices this before
+  its next write and opens a new connection: no point is lost or counted twice. A parent request
+  that is under way at that moment can fail; it is not sent again (see above).
 - `'keepalive' => false` opens a new connection for each point, as 0.2.1 did.
   `close()` closes the kept connection; the client still works afterwards.
 
