@@ -140,9 +140,10 @@ extension to install beyond `openssl` for `https://` addresses.
 - A process started with `pcntl_fork()` never uses the original's connection: it opens its own.
   Over plain `http://` it does not close it either. Over `https://`, when the child process ends
   normally, PHP closes the TLS streams it inherited, which sends a TLS close_notify on the shared
-  connection, so the server closes the parent's kept connection. The parent notices this before
-  its next write and opens a new connection: no point is lost or counted twice. A parent request
-  that is under way at that moment can fail; it is not sent again (see above).
+  connection, so the server closes the parent's kept connection. The parent usually notices this
+  before its next write and opens a new connection. No point is counted twice. A parent send made
+  in the moment the child ends, or one under way, can fail and is counted failed; it is not sent
+  again (see above).
 - `'keepalive' => false` opens a new connection for each point, as 0.2.1 did.
   `close()` closes the kept connection; the client still works afterwards.
 
