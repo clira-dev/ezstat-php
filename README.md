@@ -122,6 +122,36 @@ Good to know:
   `SIGKILL`, sends nothing more. Under PHP-FPM the end-of-script flush delays the end of the
   response unless `fastcgi_finish_request()` was called first.
 
+## Connections
+
+Without batching, a client keeps one connection to the server open and sends every point on it
+(0.2.1 opened a new one, with a new TLS handshake, for each point; on a benchmark through nginx
+that cost 88-91% of the throughput). The connection is an ordinary stream socket, so there is no
+extension to install beyond `openssl` for `https://` addresses.
+
+- A connection the server closed while it was idle, one idle for more than 15 seconds, or one
+  the last answer said to close, is replaced **before** anything is written.
+- A request that fails after it was written (a reset, a timeout, an answer cut short) is **not**
+  sent again on a new connection: the server may already have stored the point. The call returns
+  `false` and counts as failed, as in 0.2.1.
+- The `$timeout` applies to opening the connection and to each request, as before. A redirect is
+  never followed.
+- A copy made with `clone` never uses or closes the connection of the original: it opens its own.
+- A process started with `pcntl_fork()` never uses the original's connection: it opens its own.
+  Over plain `http://` it does not close it either. Over `https://`, when the child process ends
+  normally, PHP closes the TLS streams it inherited, which sends a TLS close_notify on the shared
+  connection, so the server closes the parent's kept connection. The parent usually notices this
+  before its next write and opens a new connection. No point is counted twice. A parent send made
+  in the moment the child ends, or one under way, can fail and is counted failed; it is not sent
+  again (see above).
+- `'keepalive' => false` opens a new connection for each point, as 0.2.1 did.
+  `close()` closes the kept connection; the client still works afterwards.
+
+## Endpoint
+
+A base URL ending in `/api/ez` (the default; a trailing slash is ignored) is swapped for `/ez` for
+single points. Any other base URL is used as given.
+
 ## API
 
 ### `new Client(string $apiKey, int $timeout = 5, array $options = [])`
@@ -137,6 +167,8 @@ Create a new EzStat client.
     could not be sent. Defaults to none.
   - `'base_url'` (string): Where points are sent, for example a test server. Defaults to the
     EzStat API.
+  - `'keepalive'` (bool): Without batching, reuse one connection for the points (see
+    "Connections"). Defaults to `true`; `false` opens one per point.
 
 ### `client->count(string $stat, int $count = 1): bool`
 
@@ -182,12 +214,19 @@ if (!$client->count("page_views")) {
 }
 ```
 
+## Security note
+
+Without batching, each point is sent as an HTTP `POST` to `https://api.ezstat.dev/ez` with the key and the
+point in the form-encoded body, never in the URL. A non-2xx answer, or an HTTP 200 whose body is
+`{"status":"error","msg":"..."}`, makes the call return `false` (the reason goes to the `logger` option, with the key redacted).
+
 ## Tests
 
-From this directory, with plain PHP and no Composer:
+From this directory, with plain PHP and no Composer (each script exits 0 when every check passes):
 
 ```bash
-php tests/run.php
+php tests/post_hardening.php   # the per-point send, against a local `php -S` mock server
+php tests/keepalive.php        # connection reuse, against a local keep-alive server
 ```
 
 The same tests also run under PHPUnit, if it is installed: `composer install && vendor/bin/phpunit`.
