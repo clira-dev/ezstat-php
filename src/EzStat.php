@@ -11,15 +11,39 @@ namespace EzStat;
 class Client
 {
     /** SDK version, sent in the User-Agent of every request. */
-    public const VERSION = '0.2.2';
+    public const VERSION = '0.4.1';
 
-    // Batching bounds. A batch request carries at most 100 points and at most 7 KiB of body.
-    private const MAX_BATCH_POINTS = 100;
-    private const MAX_BATCH_BYTES = 7168;
-    // Points waiting to be sent, not counting a batch that is being retried.
+    // Batching bounds. A batch request carries at most 1000 points and at most 64 KiB of JSON
+    // (the server takes 1000 points or 1,000,000 bytes per request).
+    private const MAX_BATCH_POINTS = 1000;
+    private const MAX_BATCH_BYTES = 65536;
+    // A batch is due when its oldest point has waited this many seconds, spread by the flush
+    // jitter.
+    private const FLUSH_INTERVAL = 10.0;
+    // Fast mode ('fast' => true): the flush interval when no 'flush_interval' option is given.
+    private const FAST_FLUSH_INTERVAL = 1.0;
+    // The longest flush interval used; a longer one asked for is clamped to this.
+    private const MAX_FLUSH_INTERVAL = 30.0;
+    /**
+     * Default 'flush_jitter': a timed flush waits the interval in use times a factor drawn from
+     * [1 - j, 1 + j] (0.8 to 1.2), drawn again for every flush, so clients started together do
+     * not flush in lockstep. 0 turns it off; larger values are capped at MAX_FLUSH_JITTER.
+     */
+    public const FLUSH_JITTER = 0.2;
+    public const MAX_FLUSH_JITTER = 0.5;
+    // Points waiting to be sent, the batch being retried included.
     private const MAX_BUFFER_POINTS = 10000;
-    // Attempts per batch, the first one included.
-    private const MAX_TRIES = 3;
+    // Attempts per batch, the first one included. Retries back off exponentially with jitter.
+    private const MAX_TRIES = 5;
+    private const BACKOFF_BASE = 0.5;
+    private const BACKOFF_MAX = 30.0;
+    // A batch of this many points or more is zstd-compressed (level 3); smaller ones never are.
+    private const COMPRESS_MIN_POINTS = 10;
+    private const ZSTD_LEVEL = 3;
+    private const MAX_COMPRESSED_BYTES = 262144;
+    // What one point's ikey and closing brace add at most, and what the batch token adds.
+    private const IKEY_ITEM_BYTES = 42;
+    private const TOKEN_BYTES = 69;
     // Seconds to wait before trying again after the connection could not be opened.
     private const CONNECT_RETRY_WAIT = 1.0;
     // Longest Retry-After honoured, in seconds; a larger value is treated as this.
@@ -41,6 +65,8 @@ class Client
     private const RETRY_AFTER = 'retry_after';
     private const CONNECT_FAIL = 'connect_fail';
     private const FAILED = 'failed';
+    private const RETRY = 'retry';
+    private const ENCODING = 'encoding';
 
     // The whitespace the server's trim removes from both ends of a stat name,
     // as PCRE code points for a pattern with the /u modifier.
@@ -51,6 +77,8 @@ class Client
     private string $baseUrl;
 
     private bool $batch = false;
+    /** Seconds the oldest waiting point may wait before its batch is due. */
+    private float $flushInterval = self::FLUSH_INTERVAL;
     /** @var callable|null */
     private $logger = null;
     /** True while the logger is running: a log line raised from inside it is dropped. */
@@ -61,10 +89,28 @@ class Client
 
     // Batch mode state.
     private ?\SplQueue $buffer = null;
+    /** Monotonic time each buffered point was recorded, in the same order as $buffer. */
+    private ?\SplQueue $times = null;
+    private bool $compress = true;
+    private int $maxTries = self::MAX_TRIES;
+    private float $backoffBase = self::BACKOFF_BASE;
+    /** @var callable|null */
+    private $onDrop = null;
+    private float $flushJitter = self::FLUSH_JITTER;
+    /** The wait of the next timed flush, drawn when first needed after the last batch was taken. */
+    private ?float $flushWait = null;
+    private string $sender = '';
+    private string $ikeyPrefix = '';
+    private int $batchSeq = 0;
+    /** Most points in one batch: 1,000, lowered to 100 for good after a 429 with Retry-After on a bigger batch. */
+    private int $batchPointsCap = self::MAX_BATCH_POINTS;
+    private const REDUCED_BATCH_POINTS = 100;
     private int $bufferBytes = 0;
-    /** @var array{body: string, n: int, tries: int}|null The batch being retried. */
+    /** @var array<string, mixed>|null The batch being retried: same bytes, token and ikeys on every try. */
     private ?array $pending = null;
     private float $notBefore = 0.0;
+    /** Set when a batch went back to the buffer after bare 429/503 answers on every try. */
+    private bool $requeued = false;
     private bool $closed = false;
     private bool $draining = false;
     /** True once the last close at shutdown has run: a point recorded after it still goes out. */
@@ -96,7 +142,22 @@ class Client
      * @param string $apiKey Your EzStat API key
      * @param int $timeout Request timeout in seconds (default: 5)
      * @param array $options Optional settings:
-     *   - 'batch' (bool): send points together in batches (default: false)
+     *   - 'batch' (bool): send points together in batches (default: true); 'batching' is the same
+     *     and wins when both are given
+     *   - 'flush_interval' (float): seconds the oldest waiting point may wait before its batch is
+     *     sent (default: 10). At most 30: a longer one is clamped to 30. Zero, a negative number
+     *     and anything that is not a number are not used: the default of 10 applies. It wins over
+     *     'fast' when both are given
+     *   - 'fast' (bool): use a flush interval of 1 second (default: false)
+     *   - 'compress' (bool): zstd for batches of 10 points or more, when ext-zstd is loaded (default: true)
+     *   - 'max_tries' (int): tries per batch, the first included (default: 5, at most 20)
+     *   - 'backoff_base' (float): base of the retry backoff in seconds (default: 0.5)
+     *   - 'on_drop' (callable): called as fn(int $n, int $total) when the buffer is full and its
+     *     oldest point is dropped
+     *   - 'flush_jitter' (float): spread of the timed flush (default: 0.2): each timed flush waits
+     *     the flush interval in use times a factor drawn from [1 - flush_jitter, 1 + flush_jitter],
+     *     again for every flush; 0 turns it off, at most 0.5. The jittered wait is not clamped to
+     *     30 s: a 30 s interval may wait up to 36 s
      *   - 'logger' (callable): receives one line for each point or batch that was not sent
      *   - 'base_url' (string): the endpoint to send to (default: https://api.ezstat.dev/api/ez)
      *   - 'keepalive' (bool): without batching, reuse one connection for the points (default:
@@ -118,14 +179,42 @@ class Client
             }
             $this->logger = $options['logger'];
         }
-        $this->batch = isset($options['batch']) && self::boolOption($options['batch']);
+        $this->batch = !isset($options['batch']) || self::boolOption($options['batch']);
+        if (isset($options['batching'])) {
+            $this->batch = self::boolOption($options['batching']);
+        }
+        $this->compress = !isset($options['compress']) || self::boolOption($options['compress']);
+        // Fast mode first: an explicit flush interval, when given, wins over it.
+        if (isset($options['fast']) && self::boolOption($options['fast'])) {
+            $this->flushInterval = self::FAST_FLUSH_INTERVAL;
+        }
+        if (isset($options['flush_interval'])) {
+            $this->flushInterval = self::intervalOption($options['flush_interval']) ?? self::FLUSH_INTERVAL;
+        }
+        if (isset($options['max_tries'])) {
+            $this->maxTries = max(1, min(20, (int) $options['max_tries']));
+        }
+        if (isset($options['backoff_base']) && (float) $options['backoff_base'] >= 0) {
+            $this->backoffBase = (float) $options['backoff_base'];
+        }
+        if (isset($options['on_drop'])) {
+            if (!is_callable($options['on_drop'])) {
+                throw new \InvalidArgumentException('ezstat: the on_drop option must be callable');
+            }
+            $this->onDrop = $options['on_drop'];
+        }
+        if (isset($options['flush_jitter'])) {
+            $this->flushJitter = self::flushJitterOption($options['flush_jitter']);
+        }
         $this->keepAlive = !isset($options['keepalive']) || self::boolOption($options['keepalive']);
 
         if ($this->batch) {
             $this->buffer = new \SplQueue();
+            $this->times = new \SplQueue();
             $this->ownerPid = $this->currentPid();
+            $this->newSender();
             $key = json_encode($apiKey, JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
-            $this->prefix = '{"ezkey":' . (is_string($key) ? $key : '""') . ',"data":[';
+            $this->prefix = '{"ezkey":' . (is_string($key) ? $key : '""');
             $this->registerShutdownHook();
         }
     }
@@ -166,9 +255,14 @@ class Client
             return;
         }
         $this->buffer = new \SplQueue();
+        $this->times = new \SplQueue();
+        // Its own sender id: a copy never reuses the original's batch tokens or ikeys.
+        $this->newSender();
         $this->bufferBytes = 0;
         $this->pending = null;
         $this->notBefore = 0.0;
+        $this->requeued = false;
+        $this->flushWait = null; // a copy draws its own flush wait
         $this->closed = false;
         $this->draining = false;
         $this->atShutdown = false;
@@ -211,6 +305,7 @@ class Client
             'timeout' => $this->timeout,
             'baseUrl' => $this->baseUrl,
             'batch' => $this->batch,
+            'flushInterval' => $this->flushInterval,
             'sent' => $this->sent,
             'failed' => $this->failed,
             'dropped' => $this->dropped,
@@ -364,10 +459,48 @@ class Client
             $this->log(sprintf('ezstat: %d points not sent before the client closed', $left));
         }
         $this->buffer = new \SplQueue();
+        $this->times = new \SplQueue();
         $this->bufferBytes = 0;
         $this->pending = null;
         $this->closed = true;
         $this->closeSocket();
+    }
+
+    /**
+     * Points dropped because the buffer was full (the oldest go first).
+     */
+    public function dropped(): int
+    {
+        return $this->stats()['dropped'];
+    }
+
+    /**
+     * The most points this client puts in one batch: 1,000, or 100 once the server has refused a
+     * bigger batch with 429 and Retry-After. Read-only.
+     */
+    public function batchPointsCap(): int
+    {
+        return $this->batchPointsCap;
+    }
+
+    /**
+     * The ikey of point $index of batch $seq: the sender's 16-character prefix, the sequence in
+     * base 36, "-", the index. 1 to 32 characters of [A-Za-z0-9_-], as the server requires.
+     */
+    public static function batchIkey(string $prefix, int $seq, int $index): string
+    {
+        return $prefix . base_convert((string) $seq, 10, 36) . '-' . $index;
+    }
+
+    /**
+     * Seconds to wait before retry number $tries (1 = the first retry): exponential, capped at
+     * 30 s, with jitter between half and all of the step. $r is in [0, 1).
+     */
+    public static function backoffSeconds(int $tries, float $r, float $base = self::BACKOFF_BASE): float
+    {
+        $step = min(self::BACKOFF_MAX, $base * (2 ** max(1, min($tries, 60))));
+
+        return $step / 2 + $r * $step / 2;
     }
 
     /**
@@ -593,10 +726,16 @@ class Client
         $problem = self::nameProblem($stat) ?? self::numberProblem($number);
         $item = null;
         if ($problem === null) {
-            $encoded = json_encode(['stat' => $stat, $field => $number], JSON_UNESCAPED_SLASHES);
+            // The point carries the second it was recorded, so a retry stores the same (time,
+            // ikey) and the server's ikey dedupe drops the copy. The ikey and "}" are added
+            // when the point is taken into a batch.
+            $encoded = json_encode(['stat' => $stat, $field => $number, 't' => time()], JSON_UNESCAPED_SLASHES);
+            if (is_string($encoded)) {
+                $encoded = substr($encoded, 0, -1);
+            }
             if (!is_string($encoded)) {
                 $problem = 'the point could not be encoded';
-            } elseif (strlen($this->prefix) + strlen($encoded) + strlen(self::BATCH_SUFFIX) > self::MAX_BATCH_BYTES) {
+            } elseif (strlen($this->prefix) + self::TOKEN_BYTES + strlen($encoded) + self::IKEY_ITEM_BYTES + strlen(self::BATCH_SUFFIX) > self::MAX_BATCH_BYTES) {
                 $problem = 'the point is too large for one batch';
             } else {
                 $item = $encoded;
@@ -614,15 +753,26 @@ class Client
             return $this->sendLate($item);
         }
 
-        if ($this->buffer->count() >= self::MAX_BUFFER_POINTS) {
+        $dropped = 0;
+        while ($this->waitingCount() >= self::MAX_BUFFER_POINTS && !$this->buffer->isEmpty()) {
             $oldest = $this->buffer->dequeue();
-            $this->bufferBytes -= strlen($oldest);
+            $this->times->dequeue();
+            $this->bufferBytes -= strlen($oldest) + self::IKEY_ITEM_BYTES;
             $this->dropped++;
+            $dropped++;
+        }
+        if ($dropped > 0 && $this->onDrop !== null) {
+            try {
+                call_user_func($this->onDrop, $dropped, $this->dropped);
+            } catch (\Throwable $e) {
+                // A callback never breaks recording.
+            }
         }
         $this->buffer->enqueue($item);
-        $this->bufferBytes += strlen($item);
+        $this->times->enqueue($this->now());
+        $this->bufferBytes += strlen($item) + self::IKEY_ITEM_BYTES;
 
-        if (!$this->logging && ($this->fullBatchReady() || ($this->pending !== null && $this->now() >= $this->notBefore))) {
+        if (!$this->logging && ($this->batchDue() || ($this->pending !== null && $this->now() >= $this->notBefore))) {
             // At most one batch leaves during a count() or value() call; the batches after it
             // go out on a later call, on flush() or when the script ends. A batch the logger
             // itself fills waits for that later call too: its failure line would be dropped
@@ -653,7 +803,8 @@ class Client
             return false;
         }
         try {
-            $result = $this->postBatch($this->prefix . $item . self::BATCH_SUFFIX);
+            $late = $this->buildBatch([$item]);
+            $result = $this->postBatch($late['body'], $late['token']);
         } catch (\Throwable $e) {
             $this->failed++;
             $this->lateFailed++;
@@ -728,7 +879,7 @@ class Client
                     return;
                 }
                 if ($this->pending === null) {
-                    $ready = $blocking ? !$this->buffer->isEmpty() : $this->fullBatchReady();
+                    $ready = $blocking ? !$this->buffer->isEmpty() : $this->batchDue();
                     if (!$ready) {
                         return;
                     }
@@ -753,7 +904,14 @@ class Client
                 }
                 $sentBatches++;
                 try {
-                    $this->sendPending();
+                    // Points a 429 sent back to the buffer are owed again.
+                    $owed += $this->sendPending();
+                    if ($this->requeued) {
+                        // The points are back in the buffer and the client waits: stop here,
+                        // so a down server is not hit in a loop.
+                        $this->requeued = false;
+                        return;
+                    }
                 } catch (\Throwable $e) {
                     // Tracking must never break the caller: this batch is counted failed.
                     $n = $this->pending === null ? 0 : $this->pending['n'];
@@ -769,35 +927,139 @@ class Client
     }
 
     /**
-     * Try the pending batch once and act on the answer.
+     * Try the pending batch once and act on the answer. 502, 504, 429 or 503 (with a usable Retry-After or not), a timeout and a
+     * lost or refused connection are retried with exponential backoff and jitter (a
+     * Retry-After is honoured); every try sends the same bytes, token and ikeys, so a batch
+     * that was partly stored before an error is not stored twice. 415, or 400 to a zstd body,
+     * sends the same JSON again uncompressed and turns compression off (not counted as a try).
      */
-    private function sendPending(): void
+    private function sendPending(): int
     {
         $batch = $this->pending;
-        $batch['tries']++;
         $n = $batch['n'];
-        $result = $this->postBatch($batch['body']);
+        $compressed = false;
+        $body = $batch['body'];
+        if ($this->compress && $n >= self::COMPRESS_MIN_POINTS) {
+            if (!$batch['zdone']) {
+                $batch['zdone'] = true;
+                $z = null;
+                try {
+                    $z = $this->compressBody($batch['body']);
+                } catch (\Throwable $e) {
+                    $z = null;
+                }
+                $batch['zbody'] = (is_string($z) && strlen($z) <= self::MAX_COMPRESSED_BYTES) ? $z : null;
+            }
+            if ($batch['zbody'] !== null) {
+                $body = $batch['zbody'];
+                $compressed = true;
+            }
+        }
+        $batch['tries']++;
+        $this->pending = $batch;
+        $result = $this->postBatch($body, $batch['token'], $compressed);
+        $outcome = $this->batchOutcome($result, $compressed);
 
-        if ($result['outcome'] === self::ACCEPTED) {
+        if ($outcome === self::ACCEPTED) {
             $this->sent += $n;
             $this->pending = null;
-            return;
+            return 0;
         }
-        if ($result['outcome'] === self::RETRY_AFTER || $result['outcome'] === self::CONNECT_FAIL) {
-            // Nothing from this batch was stored. Every later batch waits too.
+        if ($outcome === self::ENCODING) {
+            $this->compress = false;
+            $batch['tries']--;
+            $this->pending = $batch;
+            return 0;
+        }
+        $detail = str_replace('; not retried', '', (string) $result['detail']);
+        if ($outcome === self::RETRY && $n > self::REDUCED_BATCH_POINTS && ($result['code'] ?? 0) === 429 && $result['outcome'] === self::RETRY_AFTER) {
+            // The server refused a batch bigger than it will take: from now on batches are at
+            // most 100 points, and these points go out again, in order, in smaller batches.
+            $this->batchPointsCap = self::REDUCED_BATCH_POINTS;
             $this->notBefore = $this->now() + $result['wait'] + $this->jitter();
-            if ($batch['tries'] < self::MAX_TRIES) {
+            $this->requeuePending();
+            return $n;
+        }
+        if ($outcome === self::RETRY) {
+            // Every later batch waits too.
+            if ($result['outcome'] === self::RETRY_AFTER) {
+                $wait = $result['wait'] + $this->jitter();
+            } else {
+                $wait = self::backoffSeconds($batch['tries'], $this->jitter(), $this->backoffBase);
+            }
+            $this->notBefore = $this->now() + $wait;
+            if ($batch['tries'] < $this->maxTries) {
                 $this->pending = $batch;
-                return;
+                return 0;
+            }
+            $code = (int) ($result['code'] ?? 0);
+            if (($code === 429 || $code === 503) && $result['outcome'] !== self::RETRY_AFTER) {
+                // Still a bare 429/503 after the last try: nothing was stored and nothing is
+                // lost. The points go back to the front of the buffer (the cap stays as it is)
+                // and the client waits a long backoff step before it sends again.
+                $this->notBefore = $this->now() + self::backoffSeconds($this->maxTries, $this->jitter(), $this->backoffBase);
+                $this->requeuePending();
+                $this->requeued = true;
+                return $n;
             }
             $this->failed += $n;
             $this->pending = null;
-            $this->log(sprintf('ezstat: batch of %d points not sent: %s (%d tries)', $n, $result['detail'], $batch['tries']));
-            return;
+            $this->log(sprintf('ezstat: batch of %d points not sent: %s (%d tries)', $n, $detail, $batch['tries']));
+            return 0;
         }
         $this->failed += $n;
         $this->pending = null;
-        $this->log(sprintf('ezstat: batch of %d points not sent: %s', $n, $result['detail']));
+        $this->log(sprintf('ezstat: batch of %d points not sent: %s', $n, $detail));
+        return 0;
+    }
+
+    /**
+     * @param array<string, mixed> $result
+     */
+    private function batchOutcome(array $result, bool $compressed): string
+    {
+        if ($result['outcome'] === self::ACCEPTED) {
+            return self::ACCEPTED;
+        }
+        if (!empty($result['final']) && $result['outcome'] !== self::ACCEPTED) {
+            return self::FAILED;
+        }
+        if ($result['outcome'] === self::RETRY_AFTER || $result['outcome'] === self::CONNECT_FAIL) {
+            return self::RETRY;
+        }
+        if (!isset($result['code'])) {
+            // No status line: the request was sent and the answer never came (a timeout or a
+            // lost connection). Retried with the same token and ikeys. A bad base URL is final.
+            return str_contains((string) $result['detail'], 'base URL') ? self::FAILED : self::RETRY;
+        }
+        if (!empty($result['final'])) {
+            // The body says "do not retry": final whatever the status.
+            return self::FAILED;
+        }
+        $code = (int) $result['code'];
+        if ($compressed && ($code === 415 || $code === 400)) {
+            return self::ENCODING;
+        }
+        // 429 and 503 with a usable Retry-After are the RETRY_AFTER outcome above; without one
+        // they are retried with the backoff, and requeued when the tries run out.
+        if ($code === 502 || $code === 504 || $code === 429 || $code === 503) {
+            return self::RETRY;
+        }
+
+        return self::FAILED;
+    }
+
+    /**
+     * @internal zstd frame of $data at level 3, or null when ext-zstd is not loaded.
+     */
+    protected function compressBody(string $data): ?string
+    {
+        if (!function_exists('zstd_compress')) {
+            return null;
+        }
+        $out = \zstd_compress($data, self::ZSTD_LEVEL);
+
+        return is_string($out) ? $out : null;
     }
 
     /**
@@ -811,7 +1073,7 @@ class Client
      * @internal
      * @return array{outcome: string, detail: string, wait: float}
      */
-    protected function postBatch(string $body): array
+    protected function postBatch(string $body, ?string $token = null, bool $compressed = false): array
     {
         $url = self::splitBaseUrl($this->baseUrl);
         if ($url === null) {
@@ -821,7 +1083,9 @@ class Client
         return $this->exchange(
             $url,
             "Content-Type: application/json\r\nAccept: application/json\r\nX-EzStat-Strict: 1\r\n"
-            . 'User-Agent: ezstat-php/' . self::VERSION . "\r\n",
+            . 'User-Agent: ezstat-php/' . self::VERSION . "\r\n"
+            . ($token !== null ? 'X-Ez-Batch-Id: ' . $token . "\r\n" : '')
+            . ($compressed ? "Content-Encoding: zstd\r\n" : ''),
             $body
         );
     }
@@ -983,6 +1247,9 @@ class Client
             }
 
             return ['outcome' => self::ACCEPTED, 'detail' => '', 'wait' => 0.0, 'close' => $close] + $seen;
+        }
+        if (stripos(substr($body, 0, 65536), 'do not retry') !== false) {
+            return ['outcome' => self::FAILED, 'detail' => sprintf('HTTP %d; the answer says do not retry', $code), 'wait' => 0.0, 'close' => $close, 'final' => true] + $seen;
         }
         if (($code === 503 || $code === 429) && isset($headers['retry-after'])) {
             $seconds = self::parseRetryAfter($headers['retry-after'], time());
@@ -1270,47 +1537,194 @@ class Client
     }
 
     /**
-     * True when the buffer holds at least one full batch (100 points or 7 KiB of body).
+     * True when the buffer holds at least one full batch (1,000 points or 64 KiB of body).
      */
     private function fullBatchReady(): bool
     {
         $n = $this->buffer->count();
-        if ($n >= self::MAX_BATCH_POINTS) {
+        if ($n >= $this->batchPointsCap) {
             return true;
         }
         if ($n === 0) {
             return false;
         }
 
-        return strlen($this->prefix) + $this->bufferBytes + ($n - 1) + strlen(self::BATCH_SUFFIX) > self::MAX_BATCH_BYTES;
+        return strlen($this->prefix) + self::TOKEN_BYTES + $this->bufferBytes + ($n - 1) + strlen(self::BATCH_SUFFIX) > self::MAX_BATCH_BYTES;
+    }
+
+    /**
+     * True when a batch is due: a full one is waiting, or the oldest waiting point has waited the
+     * drawn flush wait: the flush interval in use (10 s by default, 1 s in fast mode, whatever
+     * 'flush_interval' asks for up to 30 s) times a factor drawn from [1 - j, 1 + j] (0.8 to 1.2
+     * by default). A full batch never waits for that draw.
+     * PHP has no background thread, so this is checked on every count() and value() call;
+     * flush(), close() and the end of the script send the rest.
+     */
+    private function batchDue(): bool
+    {
+        if ($this->fullBatchReady()) {
+            return true;
+        }
+
+        return !$this->times->isEmpty() && $this->now() - $this->times->bottom() >= $this->nextFlushWait();
+    }
+
+    /**
+     * The wait of the next timed flush: the interval in use times the jitter factor, drawn once
+     * per flush and the same until a batch is taken. The jittered wait is not clamped to
+     * MAX_FLUSH_INTERVAL: a 30 s interval may wait up to 36 s.
+     */
+    private function nextFlushWait(): float
+    {
+        if ($this->flushWait === null) {
+            $this->flushWait = self::flushWait($this->flushInterval, $this->flushJitter, $this->flushRandom());
+        }
+
+        return $this->flushWait;
+    }
+
+    /**
+     * The 'flush_jitter' option as used: a finite number (or numeric string) clamped to
+     * 0..MAX_FLUSH_JITTER; anything else (null, a bool, NAN, INF) is FLUSH_JITTER.
+     */
+    public static function flushJitterOption(mixed $value): float
+    {
+        if (is_string($value) && is_numeric($value)) {
+            $value = (float) $value;
+        }
+        if (!is_int($value) && !is_float($value)) {
+            return self::FLUSH_JITTER;
+        }
+        $v = (float) $value;
+        if (!is_finite($v)) {
+            return self::FLUSH_JITTER;
+        }
+
+        return min(self::MAX_FLUSH_JITTER, max(0.0, $v));
+    }
+
+    /**
+     * The wait in seconds of one timed flush: $interval times a factor drawn uniformly from
+     * [1 - $jitter, 1 + $jitter] with $r (in [0, 1); values outside are clamped). A jitter of 0
+     * gives the interval itself. Size-triggered flushes never wait for this.
+     */
+    public static function flushWait(float $interval, float $jitter, float $r): float
+    {
+        $j = self::flushJitterOption($jitter);
+        if ($j == 0.0) {
+            return $interval;
+        }
+        if (is_nan($r)) {
+            $r = 0.5;
+        }
+        $r = min(1.0, max(0.0, $r));
+
+        return $interval * (1 + $j * (2 * $r - 1));
     }
 
     /**
      * Take the oldest points that fit in one batch.
      *
-     * @return array{body: string, n: int, tries: int}
+     * @return array<string, mixed>
      */
     private function takeBatch(): array
     {
         $items = [];
-        $size = strlen($this->prefix) + strlen(self::BATCH_SUFFIX);
-        while (!$this->buffer->isEmpty() && count($items) < self::MAX_BATCH_POINTS) {
+        $times = [];
+        $size = strlen($this->prefix) + self::TOKEN_BYTES + strlen(self::BATCH_SUFFIX);
+        while (!$this->buffer->isEmpty() && count($items) < $this->batchPointsCap) {
             $next = $this->buffer->bottom();
-            $add = strlen($next) + ($items === [] ? 0 : 1);
-            if ($size + $add > self::MAX_BATCH_BYTES) {
+            $add = strlen($next) + self::IKEY_ITEM_BYTES + ($items === [] ? 0 : 1);
+            if ($items !== [] && $size + $add > self::MAX_BATCH_BYTES) {
                 break;
             }
             $this->buffer->dequeue();
-            $this->bufferBytes -= strlen($next);
+            $times[] = $this->times->dequeue();
+            $this->bufferBytes -= strlen($next) + self::IKEY_ITEM_BYTES;
             $items[] = $next;
             $size += $add;
         }
+        if ($items !== []) {
+            $this->flushWait = null; // the next timed flush draws its own wait
+        }
+
+        $batch = $this->buildBatch($items);
+        $batch['items'] = $items;
+        $batch['times'] = $times;
+
+        return $batch;
+    }
+
+    /**
+     * Put the points of the pending batch back at the front of the buffer, in their order and
+     * with their record time, after a 429 stored nothing. The buffer bound applies: when it
+     * would be exceeded the oldest points are dropped and counted.
+     */
+    private function requeuePending(): void
+    {
+        $batch = $this->pending;
+        $this->pending = null;
+        if ($batch === null || !isset($batch['items'])) {
+            return;
+        }
+        for ($i = count($batch['items']) - 1; $i >= 0; $i--) {
+            $this->buffer->unshift($batch['items'][$i]);
+            $this->times->unshift($batch['times'][$i]);
+            $this->bufferBytes += strlen($batch['items'][$i]) + self::IKEY_ITEM_BYTES;
+        }
+        $dropped = 0;
+        while ($this->buffer->count() > self::MAX_BUFFER_POINTS) {
+            $oldest = $this->buffer->shift();
+            $this->times->shift();
+            $this->bufferBytes -= strlen($oldest) + self::IKEY_ITEM_BYTES;
+            $this->dropped++;
+            $dropped++;
+        }
+        if ($dropped > 0 && $this->onDrop !== null) {
+            try {
+                call_user_func($this->onDrop, $dropped, $this->dropped);
+            } catch (\Throwable $e) {
+                // A callback never breaks recording.
+            }
+        }
+    }
+
+    /**
+     * One new batch from encoded points (each without its closing brace): the next sequence
+     * number, its token "<sender>:<seq>" and one ikey per point derived from it.
+     *
+     * @param list<string> $items
+     * @return array<string, mixed>
+     */
+    private function buildBatch(array $items): array
+    {
+        $seq = ++$this->batchSeq;
+        $token = $this->sender . ':' . $seq;
+        $parts = [];
+        foreach ($items as $i => $item) {
+            $parts[] = $item . ',"ikey":"' . self::batchIkey($this->ikeyPrefix, $seq, $i) . '"}';
+        }
 
         return [
-            'body' => $this->prefix . implode(',', $items) . self::BATCH_SUFFIX,
+            'body' => $this->prefix . ',"batch":"' . $token . '","data":[' . implode(',', $parts) . self::BATCH_SUFFIX,
             'n' => count($items),
             'tries' => 0,
+            'token' => $token,
+            'zbody' => null,
+            'zdone' => false,
         ];
+    }
+
+    /**
+     * A new sender identity (per client and process): 16 random bytes, as 32 hex characters
+     * for the token and a 16-character base64url prefix for the ikeys.
+     */
+    private function newSender(): void
+    {
+        $id = random_bytes(16);
+        $this->sender = bin2hex($id);
+        $this->ikeyPrefix = rtrim(strtr(base64_encode(substr($id, 0, 12)), '+/', '-_'), '=');
+        $this->batchSeq = 0;
     }
 
     private function waitingCount(): int
@@ -1334,9 +1748,13 @@ class Client
     private function forgetInherited(): void
     {
         $this->buffer = new \SplQueue();
+        $this->times = new \SplQueue();
+        $this->newSender();
         $this->bufferBytes = 0;
         $this->pending = null;
         $this->notBefore = 0.0;
+        $this->requeued = false;
+        $this->flushWait = null; // a forked child draws its own flush wait
         // Drop the inherited socket without closing it: the parent still uses it. Keep it
         // referenced so the child does not destroy the stream (over TLS that sends close_notify).
         if (is_resource($this->socket)) {
@@ -1373,6 +1791,25 @@ class Client
         }
 
         return !empty($value);
+    }
+
+    /**
+     * The flush interval asked for, in seconds, at most 30. Null when the value cannot be used
+     * (not a number, not a number at all, zero or negative): the default of 10 s then applies.
+     *
+     * @param mixed $value
+     */
+    private static function intervalOption($value): ?float
+    {
+        if (!is_numeric($value)) {
+            return null;
+        }
+        $seconds = (float) $value;
+        if (is_nan($seconds) || $seconds <= 0.0) {
+            return null;
+        }
+
+        return min($seconds, self::MAX_FLUSH_INTERVAL);
     }
 
     private function log(string $line): void
@@ -1434,6 +1871,19 @@ class Client
         $left = time_nanosleep($whole, $nanos);
         while (is_array($left)) {
             $left = time_nanosleep($left['seconds'], $left['nanoseconds']);
+        }
+    }
+
+    /**
+     * @internal Uniform in [0, 1): the draw of each timed flush's wait (CSPRNG, so forked
+     * workers never share a sequence).
+     */
+    protected function flushRandom(): float
+    {
+        try {
+            return random_int(0, mt_getrandmax()) / (mt_getrandmax() + 1);
+        } catch (\Throwable $e) {
+            return mt_rand() / (mt_getrandmax() + 1);
         }
     }
 

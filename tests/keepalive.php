@@ -79,7 +79,7 @@ function withServer(callable $run): void
 
 // 1. One TCP connection for many sends.
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
     $allOk = true;
     for ($i = 0; $i < 25; $i++) {
         $allOk = $c->count('signups') && $allOk;
@@ -93,7 +93,7 @@ withServer(static function (int $port, string $dir): void {
 
 // 2. keepalive false: one connection per send.
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez", 'keepalive' => false]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez", 'keepalive' => false]);
     for ($i = 0; $i < 4; $i++) {
         $c->count('signups');
     }
@@ -102,7 +102,7 @@ withServer(static function (int $port, string $dir): void {
 
 // 3. Reconnect after the server closes the connection (it answers, then closes).
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
     check($c->count('bye') === true, 'the point before the close is stored');
     usleep(150000);
     check($c->count('after') === true, 'a send after the server closed the connection works');
@@ -113,7 +113,7 @@ withServer(static function (int $port, string $dir): void {
 
 // 4. Connection: close in the answer: the next send reconnects.
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
     for ($i = 0; $i < 3; $i++) {
         check($c->count('closeheader') === true, "closeheader send $i");
     }
@@ -123,7 +123,7 @@ withServer(static function (int $port, string $dir): void {
 // 5. No duplicate when the connection dies after the request was read.
 withServer(static function (int $port, string $dir): void {
     $logs = [];
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez", 'logger' => static function (string $l) use (&$logs): void { $logs[] = $l; }]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez", 'logger' => static function (string $l) use (&$logs): void { $logs[] = $l; }]);
     check($c->count('warm') === true, 'warm-up point');
     check($c->count('dies') === false, 'a dropped connection is a failure');
     $log = readLog($dir);
@@ -134,7 +134,7 @@ withServer(static function (int $port, string $dir): void {
 
 // 6. Timeout still applies on the kept connection.
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 1, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+    $c = new Client(KEY, 1, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
     check($c->count('fast') === true, 'fast point');
     $t = microtime(true);
     check($c->count('hang') === false, 'a stalled answer is a failure');
@@ -144,7 +144,7 @@ withServer(static function (int $port, string $dir): void {
 // 7. A redirect is refused and not followed; the target gets nothing.
 withServer(static function (int $tport, string $tdir): void {
     withServer(static function (int $port, string $dir) use ($tport, $tdir): void {
-        $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+        $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
         for ($i = 0; $i < 3; $i++) {
             check($c->count("redirect:$tport") === false, "redirect $i is a failure");
         }
@@ -155,7 +155,7 @@ withServer(static function (int $tport, string $tdir): void {
 
 // 8. close() closes the kept connection; the client still works.
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
     $c->count('a');
     $c->close();
     check($c->count('b') === true, 'a client works after close()');
@@ -164,7 +164,7 @@ withServer(static function (int $port, string $dir): void {
 
 // 9. A clone does not share the connection.
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
     $c->count('a');
     $d = clone $c;
     check($d->count('b') === true && $c->count('c') === true, 'both the clone and the original send');
@@ -174,7 +174,7 @@ withServer(static function (int $port, string $dir): void {
 // 9b. A forked child opens its own connection and leaves the parent's alone.
 if (function_exists('pcntl_fork')) {
     withServer(static function (int $port, string $dir): void {
-        $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez"]);
+        $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez"]);
         $c->count('parent1');
         $pid = pcntl_fork();
         if ($pid === 0) {
@@ -218,7 +218,7 @@ if (function_exists('pcntl_fork') && trim((string) shell_exec('command -v openss
         usleep(50000);
     }
     $port = (int) file_get_contents($dir . '/port');
-    $c = new Client(KEY, 3, ['base_url' => "https://127.0.0.1:$port/api/ez"]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "https://127.0.0.1:$port/api/ez"]);
     check($c->count('parent1') === true, 'TLS: the parent sends');
     $pid = pcntl_fork();
     if ($pid === 0) {
@@ -250,7 +250,7 @@ if (function_exists('pcntl_fork') && trim((string) shell_exec('command -v openss
 foreach ([180, 188, 192, 196, 199, 200] as $pad) {
     withServer(static function (int $port, string $dir) use ($pad): void {
         $logs = [];
-        $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez", 'logger' => static function (string $l) use (&$logs): void { $logs[] = $l; }]);
+        $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez", 'logger' => static function (string $l) use (&$logs): void { $logs[] = $l; }]);
         $msg = str_repeat('x', $pad) . KEY . ' tail';
         $body = json_encode(['status' => 'error', 'msg' => $msg]);
         check($c->count('body:' . base64_encode($body)) === false, "pad $pad is a refusal");
@@ -267,7 +267,7 @@ foreach ([180, 188, 192, 196, 199, 200] as $pad) {
     });
 }
 withServer(static function (int $port, string $dir): void {
-    $c = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$port/api/ez/"]);
+    $c = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$port/api/ez/"]);
     check($c->count('a') === true, 'a trailing slash on the batch base posts to /ez');
     $refused = ['{"status":"error"}', '{"error":"x"}', '{"error":"0"}', '{"error":true}'];
     $fine = ['{"status":"ok"}', '{"error":0}', '{"error":[]}', '{}', '{"error":false}', '{"error":""}', '{"error":null}',

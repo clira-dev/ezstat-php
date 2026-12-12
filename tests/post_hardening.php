@@ -53,7 +53,7 @@ function scenario(int $status, string $body, callable $run, ?array &$logs = null
     [$proc, $port] = startMock($dir);
     $logs = [];
     try {
-        $client = new Client(KEY, 3, [
+        $client = new Client(KEY, 3, ['batch' => false, 
             'base_url' => "http://127.0.0.1:$port/api/ez",
             'logger' => static function (string $line) use (&$logs): void {
                 $logs[] = $line;
@@ -135,7 +135,7 @@ foreach ([301, 302, 307, 308] as $code) {
         'status' => $code, 'body' => '', 'location' => "http://127.0.0.1:$targetPort/ez",
     ]));
     [$sourceProc, $sourcePort] = startMock($sourceDir);
-    $client = new Client(KEY, 3, ['base_url' => "http://127.0.0.1:$sourcePort/api/ez"]);
+    $client = new Client(KEY, 3, ['batch' => false, 'base_url' => "http://127.0.0.1:$sourcePort/api/ez"]);
     $result = $client->count('signups');
     foreach ([$targetProc, $sourceProc] as $proc) {
         proc_terminate($proc);
@@ -153,7 +153,7 @@ foreach ([301, 302, 307, 308] as $code) {
     check($client->stats()['failed'] === 1 && $client->stats()['sent'] === 0, "$code: stats count one failed point");
 }
 
-check(Client::VERSION === '0.2.2', 'version is 0.2.2');
+check(Client::VERSION === '0.4.1', 'version is 0.4.1');
 
 echo $checks - $failures, '/', $checks, " checks passed\n";
 exit($failures === 0 ? 0 : 1);
