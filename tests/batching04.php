@@ -123,7 +123,7 @@ function stored(string $dir): array
 }
 
 // version, default on, opt-out
-check(Client::VERSION === '0.4.1', 'version is 0.4.1');
+check(Client::VERSION === '0.4.2', 'version is 0.4.2');
 engine([], static function (string $url, string $dir): void {
     $c = new Client(KEY, 3, ['base_url' => $url]);
     check($c->count('a') && $c->count('b') && $c->value('c', 1.5), 'queued');
@@ -526,7 +526,7 @@ check(array_sum(array_column($calls, 0)) === 50 && end($calls)[1] === 50, 'on_dr
 check($c->stats()['dropped'] === 50, 'stats dropped');
 unset($c);
 
-// integration: partial 503s and lost answers, 0 dups stored, 0 loss
+// integration: partial 503s and missing answers, no duplicates stored, all points delivered
 $faults = [];
 for ($n = 1; $n <= 80; $n++) {
     if ($n % 3 === 0) {
@@ -555,7 +555,7 @@ engine($faults, static function (string $url, string $dir): void {
     check($c->stats()['sent'] === $offered && $c->stats()['failed'] === 0, 'acked == offered: ' . json_encode($c->stats()));
     check(count($st['keys']) === $offered, 'stored == offered: ' . count($st['keys']));
     check($st['dups'] > 0, 'faults did cause resends');
-    check($values === range(0, $offered - 1), 'no point lost, none stored twice');
+    check($values === range(0, $offered - 1), 'every point stored, none stored twice');
 });
 
 // A large batch that the engine stored half of before answering 503: the retry is recognised
@@ -573,7 +573,7 @@ engine(['1' => 'partial503'], static function (string $url, string $dir): void {
     check(count($s) >= 2 && count($s[0]['json']['data']) > 500 && count($s[0]['json']['data']) <= 1000, 'a large batch is retried whole: ' . count($s[0]['json']['data']) . ' points');
     check($s[0]['text'] === $s[1]['text'], 'the retry sends the same bytes');
     check(count($st['keys']) === 1000 && $st['dups'] > 0, 'the partly stored batch is stored once: ' . count($st['keys']) . ' keys, ' . $st['dups'] . ' dups');
-    check($values === range(0, 999), 'no point lost, none stored twice');
+    check($values === range(0, 999), 'every point stored, none stored twice');
     check($c->stats()['sent'] === 1000 && $c->stats()['failed'] === 0, 'every point acked: ' . json_encode($c->stats()));
 });
 

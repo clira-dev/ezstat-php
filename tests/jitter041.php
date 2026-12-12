@@ -118,7 +118,7 @@ function seen(string $dir): array
 $near = static fn (float $a, float $b): bool => abs($a - $b) < 1e-12;
 
 // version, constants, defaults
-check(Client::VERSION === '0.4.1', 'version is 0.4.1');
+check(Client::VERSION === '0.4.2', 'version is 0.4.2');
 check(Client::FLUSH_JITTER === 0.2 && Client::MAX_FLUSH_JITTER === 0.5, 'jitter constants are 0.2 and 0.5');
 check(jitterOf(new Client(KEY)) === 0.2, 'flush_jitter defaults to 0.2');
 check(jitterOf(new Client(KEY, 5, ['flush_jitter' => 0])) === 0.0, 'flush_jitter 0 is kept');

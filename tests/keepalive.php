@@ -192,7 +192,7 @@ if (function_exists('pcntl_fork')) {
 
 // 9c. S3 (CoS review of 0.2.2): over TLS, a forked child that ends normally makes PHP close the
 // TLS streams it inherited, which sends a TLS close_notify; the parent's kept connection is then
-// closed by the server. The parent reconnects before its next write: no point is lost or doubled.
+// closed by the server. The parent reconnects before its next write: every point is delivered once.
 if (function_exists('pcntl_fork') && trim((string) shell_exec('command -v openssl')) !== '') {
     $tlsDir = sys_get_temp_dir() . '/ezstat-tls-' . bin2hex(random_bytes(4));
     mkdir($tlsDir);

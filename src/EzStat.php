@@ -11,7 +11,7 @@ namespace EzStat;
 class Client
 {
     /** SDK version, sent in the User-Agent of every request. */
-    public const VERSION = '0.4.1';
+    public const VERSION = '0.4.2';
 
     // Batching bounds. A batch request carries at most 1000 points and at most 64 KiB of JSON
     // (the server takes 1000 points or 1,000,000 bytes per request).
@@ -994,8 +994,8 @@ class Client
             }
             $code = (int) ($result['code'] ?? 0);
             if (($code === 429 || $code === 503) && $result['outcome'] !== self::RETRY_AFTER) {
-                // Still a bare 429/503 after the last try: nothing was stored and nothing is
-                // lost. The points go back to the front of the buffer (the cap stays as it is)
+                // Still a bare 429/503 after the last try: nothing was stored and every point
+                // is kept. The points go back to the front of the buffer (the cap stays as it is)
                 // and the client waits a long backoff step before it sends again.
                 $this->notBefore = $this->now() + self::backoffSeconds($this->maxTries, $this->jitter(), $this->backoffBase);
                 $this->requeuePending();

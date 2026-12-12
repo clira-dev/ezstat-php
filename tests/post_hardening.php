@@ -153,7 +153,7 @@ foreach ([301, 302, 307, 308] as $code) {
     check($client->stats()['failed'] === 1 && $client->stats()['sent'] === 0, "$code: stats count one failed point");
 }
 
-check(Client::VERSION === '0.4.1', 'version is 0.4.1');
+check(Client::VERSION === '0.4.2', 'version is 0.4.2');
 
 echo $checks - $failures, '/', $checks, " checks passed\n";
 exit($failures === 0 ? 0 : 1);

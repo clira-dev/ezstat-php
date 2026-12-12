@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.2
+
+- Test wording cleanup.
+
+## 0.4.1
 
 - Retry rule: 429 and 503 with a usable `Retry-After` honour it. Without one (or with an unusable
   one) they are retried with the 502/504 backoff (about 1, 2, 4, 8, 16 s, capped at 30 s, jitter,
